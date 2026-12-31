@@ -1,3 +1,5 @@
+# Multi Git Repo Downloader
+
 Tarayıcı yer imlerinizden GitHub repo linklerini otomatik keşfedip toplu olarak klonlayan Python aracı.
 
 ## Özellikler
