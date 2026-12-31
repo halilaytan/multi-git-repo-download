@@ -79,7 +79,7 @@ owner/repo3,BAŞARISIZ
 
 | Değişken | Açıklama |
 | --- | --- |
-| `GITHUB_TOKEN` | GitHub Personal Access Token. API rate limit sınırını artırır ve gerekli izinlere sahipse private repository bilgilerine erişim sağlar. |
+| `GITHUB_TOKEN` | GitHub Personal Access Token. API istekleri ve private repository klonları için kullanılır. |
 
 
 ## Desteklenen URL Formatları

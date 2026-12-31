@@ -8,6 +8,7 @@ import urllib.request
 import urllib.error
 import sys
 import platform
+import base64
 
 from pathlib import Path
 from urllib.parse import urlparse, unquote
@@ -75,6 +76,25 @@ EXCLUDED = {
     "organizations", "apps", "about", "site",
     "security", "enterprise", "pricing"
 }
+
+GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+def is_valid_github_owner(owner):
+    return bool(owner and GITHUB_OWNER_RE.fullmatch(owner))
+
+def is_valid_github_repo(repo):
+    return bool(
+        repo
+        and repo not in (".", "..")
+        and GITHUB_REPO_RE.fullmatch(repo)
+        and len(repo) <= 100
+    )
+
+def is_safe_destination(target):
+    destination = DEST.resolve()
+    resolved_target = target.resolve()
+    return resolved_target == destination or destination in resolved_target.parents
 
 def section(title):
     print("\n" + "=" * 60)
@@ -151,7 +171,13 @@ def discover_profiles():
                 print(f"[UYARI] Local State okunamadı: {error}")
         
         # Also scan directories directly for profiles not in Local State
-        for profile_dir in root.iterdir():
+        try:
+            profile_entries = list(root.iterdir())
+        except OSError as error:
+            print(f"[UYARI] Profil dizini okunamadı: {root}: {error}")
+            profile_entries = []
+
+        for profile_dir in profile_entries:
             if not profile_dir.is_dir():
                 continue
             if profile_dir.name not in known_profiles:
@@ -181,8 +207,8 @@ def discover_profiles():
                                     c += count_urls(v)
                             return c
                         count = count_urls(data)
-                    except:
-                        pass
+                    except (OSError, json.JSONDecodeError) as error:
+                        print(f"[UYARI] Yer imi sayımı yapılamadı: {bookmarks_path}: {error}")
                     
                     profiles.append({
                         "browser": browser_name,
@@ -301,32 +327,35 @@ def normalize_github_url(link):
         if not parts:
             return None
         
-        if parts[0].lower() in EXCLUDED:
-            return None
-        
         # Organizasyon repository sayfası
         if (
             len(parts) >= 3
             and parts[0] == "orgs"
             and parts[2] == "repositories"
         ):
-            return ("org", parts[1])
+            org = parts[1]
+            return ("org", org) if is_valid_github_owner(org) else None
+
+        if parts[0].lower() in EXCLUDED:
+            return None
         
         # Organizasyon ana sayfası
         if len(parts) == 1:
-            return ("possible_org", parts[0])
+            owner = parts[0]
+            return ("possible_org", owner) if is_valid_github_owner(owner) else None
         
         owner, repo = parts[:2]
         
-        if owner.lower() in EXCLUDED:
+        if not is_valid_github_owner(owner):
             return None
         
         if repo.lower() in EXCLUDED:
             return None
         
-        repo = repo.removesuffix(".git")
+        if repo.endswith(".git"):
+            repo = repo[:-4]
         
-        if not repo:
+        if not is_valid_github_repo(repo):
             return None
         
         return ("repo", f"{owner}/{repo}")
@@ -374,6 +403,10 @@ def inspect_repositories(repos):
     
     for name in sorted(repos):
         target = DEST / name
+
+        if not is_safe_destination(target):
+            conflicts.append(name)
+            continue
         
         if (target / ".git").is_dir():
             existing.append(name)
@@ -464,7 +497,29 @@ def download_repositories(repos):
     results = []
     
     for index, name in enumerate(sorted(repos), 1):
+        if "/" not in name:
+            print(f"\n[{index}/{len(repos)}] {name}")
+            print("[HATA] Geçersiz repository adı")
+            failed += 1
+            results.append([name, "GEÇERSİZ"])
+            continue
+
+        owner, repo = name.split("/", 1)
+        if "/" in repo or not is_valid_github_owner(owner) or not is_valid_github_repo(repo):
+            print(f"\n[{index}/{len(repos)}] {name}")
+            print("[HATA] Geçersiz repository adı")
+            failed += 1
+            results.append([name, "GEÇERSİZ"])
+            continue
+
         target = DEST / name
+
+        if not is_safe_destination(target):
+            print(f"\n[{index}/{len(repos)}] {name}")
+            print("[HATA] Güvenli indirme dizini dışına çıkılıyor")
+            failed += 1
+            results.append([name, "GEÇERSİZ"])
+            continue
         
         print(f"\n[{index}/{len(repos)}] {name}")
         
@@ -492,7 +547,21 @@ def download_repositories(repos):
         ]
         
         try:
-            result = subprocess.run(command)
+            env = os.environ.copy()
+            token = env.get("GITHUB_TOKEN")
+            if token:
+                encoded = base64.b64encode(
+                    f"x-access-token:{token}".encode("utf-8")
+                ).decode("ascii")
+                try:
+                    config_count = int(env.get("GIT_CONFIG_COUNT", "0"))
+                except ValueError:
+                    config_count = 0
+                env["GIT_CONFIG_COUNT"] = str(config_count + 1)
+                env[f"GIT_CONFIG_KEY_{config_count}"] = "http.extraheader"
+                env[f"GIT_CONFIG_VALUE_{config_count}"] = f"Authorization: Basic {encoded}"
+
+            result = subprocess.run(command, env=env)
             
             if result.returncode == 0:
                 print("[BAŞARILI]")
@@ -502,10 +571,14 @@ def download_repositories(repos):
                 print("[BAŞARISIZ]")
                 failed += 1
                 results.append([name, "BAŞARISIZ"])
+                if target.exists():
+                    shutil.rmtree(target)
         except Exception as error:
             print(f"[HATA] {error}")
             failed += 1
             results.append([name, str(error)])
+            if target.exists():
+                shutil.rmtree(target)
     
     report = DEST / (
         "download-report-" +
